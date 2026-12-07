@@ -1,0 +1,462 @@
+//! 渲染：lazygit 风格的三栏布局
+
+use crate::app::{App, ItemKind, Tab};
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{block::BorderType, Block, Borders, List, ListItem, ListState, Paragraph},
+    Frame,
+};
+use unicode_width::UnicodeWidthStr;
+
+pub fn fmt_size(n: u64) -> String {
+    if n < 1024 {
+        format!("{n}B")
+    } else if n < 1024 * 1024 {
+        format!("{:.1}K", n as f64 / 1024.0)
+    } else {
+        format!("{:.1}M", n as f64 / (1024.0 * 1024.0))
+    }
+}
+
+const BOT_COLORS: &[(&str, Color)] = &[
+    ("green", Color::Green),
+    ("red", Color::Red),
+    ("blue", Color::Blue),
+    ("yellow", Color::Yellow),
+    ("cyan", Color::Cyan),
+    ("magenta", Color::Magenta),
+    ("orange", Color::Rgb(255, 165, 0)),
+    ("purple", Color::Rgb(180, 120, 255)),
+];
+
+fn bot_color(name: &str) -> Color {
+    BOT_COLORS
+        .iter()
+        .find(|(k, _)| *k == name)
+        .map(|(_, c)| *c)
+        .unwrap_or(Color::Gray)
+}
+
+pub fn draw(f: &mut Frame, app: &App) {
+    let area = f.area();
+
+    if app.show_help {
+        draw_help(f, area);
+        return;
+    }
+
+    // 底部状态栏 + 命令提示
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // 顶部标签
+            Constraint::Min(3),    // 主体
+            Constraint::Length(1), // 状态行
+            Constraint::Length(1), // 键位提示
+        ])
+        .split(area);
+
+    draw_tabs(f, chunks[0], app);
+
+    // 左边 bot 列表 | 右边文件树 | 最右信息
+    let body = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(24),
+            Constraint::Min(30),
+            Constraint::Length(28),
+        ])
+        .split(chunks[1]);
+
+    draw_bot_list(f, body[0], app);
+    draw_tree(f, body[1], app);
+    draw_info(f, body[2], app);
+
+    draw_status(f, chunks[2], app);
+    draw_hints(f, chunks[3]);
+}
+
+fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
+    let mk = |name: &str, active: bool, key: &str| {
+        if active {
+            Span::styled(
+                format!(" {key} {name} "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(format!(" {key} {name} "), Style::default().fg(Color::DarkGray))
+        }
+    };
+    let line = Line::from(vec![
+        Span::styled(" lazymaus ", Style::default().fg(Color::Black).bg(Color::White).add_modifier(Modifier::BOLD)),
+        Span::raw("  "),
+        mk("Bots", app.tab == Tab::Bots, "1"),
+        mk("Team", app.tab == Tab::Team, "2"),
+        Span::raw("  "),
+        Span::styled(
+            app.root.display().to_string(),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_bot_list(f: &mut Frame, area: Rect, app: &App) {
+    let mut items: Vec<ListItem> = Vec::new();
+    let mut state = ListState::default();
+    state.select(Some(app.bot_idx));
+
+    for (i, bot) in app.snap.bots.iter().enumerate() {
+        let selected = i == app.bot_idx && app.tab == Tab::Bots;
+        let c = bot_color(&bot.color);
+        let n = bot.file_count();
+
+        let name_style = if selected {
+            Style::default().fg(Color::Black).bg(c).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(c).add_modifier(Modifier::BOLD)
+        };
+
+        let line1 = Line::from(vec![
+            Span::styled(format!(" {:11}", truncate(&bot.name, 11)), name_style),
+            Span::styled(
+                format!(" {n:>3}"),
+                if selected {
+                    Style::default().fg(Color::Black).bg(c)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                },
+            ),
+        ]);
+        let line2 = Line::from(Span::styled(
+            format!("  {}", truncate(&bot.title, 20)),
+            if selected {
+                Style::default().fg(Color::Black).bg(Color::Gray)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            },
+        ));
+        items.push(ListItem::new(vec![line1, line2]));
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Span::styled(" Bots ", Style::default().fg(Color::Cyan)));
+
+    let list = List::new(items).block(block);
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn truncate(s: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut w = 0;
+    for ch in s.chars() {
+        let cw = UnicodeWidthStr::width(ch.to_string().as_str());
+        if w + cw > width {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out
+}
+
+fn draw_tree(f: &mut Frame, area: Rect, app: &App) {
+    let title = match app.tab {
+        Tab::Bots => app
+            .current_bot()
+            .map(|b| format!(" {} · {} ", b.name, b.title))
+            .unwrap_or_else(|| " 文件 ".into()),
+        Tab::Team => " 团队文件 ".into(),
+    };
+
+    let mut items: Vec<ListItem> = Vec::new();
+    for (i, item) in app.tree.iter().enumerate() {
+        let selected = i == app.tree_idx;
+        let indent = "  ".repeat(item.depth);
+
+        let base = if selected {
+            Style::default().bg(Color::Rgb(40, 60, 80))
+        } else {
+            Style::default()
+        };
+
+        let (icon, color) = match item.kind {
+            ItemKind::Section => ("", Color::Blue),
+            ItemKind::File if item.tag.as_deref() == Some("MEMORY") => ("◆ ", Color::Yellow),
+            ItemKind::File if item.tag.as_deref() == Some("SOUL") => ("★ ", Color::Magenta),
+            ItemKind::File => ("· ", Color::White),
+            ItemKind::TeamFile => ("▪ ", Color::Cyan),
+        };
+
+        let label_color = if item.warn {
+            Color::Red
+        } else {
+            color
+        };
+
+        let mut spans = vec![
+            Span::styled(indent, base),
+            Span::styled(icon, base.fg(label_color)),
+            Span::styled(
+                item.label.clone(),
+                base.fg(label_color).add_modifier(if item.is_dir {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+            ),
+        ];
+
+        if !item.detail.is_empty() {
+            spans.push(Span::styled(
+                format!("  {}", item.detail),
+                base.fg(if item.warn { Color::Red } else { Color::DarkGray }),
+            ));
+        }
+
+        items.push(ListItem::new(Line::from(spans)));
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Span::styled(title, Style::default().fg(Color::Yellow)));
+
+    // 手动滚动，保证选中项可见
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let offset = if app.tree_idx >= inner_h {
+        app.tree_idx + 1 - inner_h
+    } else {
+        0
+    };
+
+    let list = List::new(items).block(block);
+    let mut state = ListState::default();
+    state.select(Some(app.tree_idx.saturating_sub(offset)));
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn draw_info(f: &mut Frame, area: Rect, app: &App) {
+    let mut lines: Vec<Line> = Vec::new();
+
+    match app.tab {
+        Tab::Bots => {
+            if let Some(bot) = app.current_bot() {
+                lines.push(Line::from(Span::styled(
+                    &bot.name,
+                    Style::default()
+                        .fg(bot_color(&bot.color))
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(Span::styled(
+                    &bot.title,
+                    Style::default().fg(Color::Gray),
+                )));
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled("id  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("{}…", &bot.id[..8.min(bot.id.len())]),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("文件 ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        bot.file_count().to_string(),
+                        Style::default().fg(Color::White),
+                    ),
+                ]));
+                if let Some(m) = &bot.memory {
+                    lines.push(Line::from(vec![
+                        Span::styled("memory ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            m.file_count().to_string(),
+                            Style::default().fg(Color::White),
+                        ),
+                    ]));
+                }
+                if let Some(t) = &bot.tools {
+                    lines.push(Line::from(vec![
+                        Span::styled("tools  ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            t.file_count().to_string(),
+                            Style::default().fg(Color::White),
+                        ),
+                    ]));
+                }
+                lines.push(Line::from(""));
+                // 预算进度
+                if let Some(f) = &bot.memory_file {
+                    let used = f.lines.unwrap_or(0);
+                    let pct = (used as f64 / crate::scan::MEMORY_MAX_LINES as f64 * 100.0) as u32;
+                    lines.push(Line::from(Span::styled(
+                        "MEMORY.md",
+                        Style::default().fg(Color::Yellow),
+                    )));
+                    lines.push(progress_line(
+                        used,
+                        crate::scan::MEMORY_MAX_LINES,
+                        pct,
+                        used > crate::scan::MEMORY_MAX_LINES,
+                    ));
+                    lines.push(Line::from(""));
+                }
+                if let Some(f) = &bot.soul_file {
+                    let pct = (f.size as f64 / crate::scan::SOUL_MAX_BYTES as f64 * 100.0) as u32;
+                    lines.push(Line::from(Span::styled(
+                        "SOUL.md",
+                        Style::default().fg(Color::Magenta),
+                    )));
+                    lines.push(progress_line(
+                        f.size as usize,
+                        crate::scan::SOUL_MAX_BYTES as usize,
+                        pct,
+                        f.size > crate::scan::SOUL_MAX_BYTES,
+                    ));
+                }
+            }
+        }
+        Tab::Team => {
+            lines.push(Line::from(Span::styled(
+                "团队级文件",
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            for t in &app.snap.team {
+                lines.push(Line::from(vec![
+                    Span::styled("▪ ", Style::default().fg(Color::Cyan)),
+                    Span::styled(&t.node.name, Style::default().fg(Color::White)),
+                ]));
+                lines.push(Line::from(Span::styled(
+                    format!("   {}", t.desc),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Span::styled(" 详情 ", Style::default().fg(Color::Cyan)));
+
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn progress_line(used: usize, max: usize, pct: u32, over: bool) -> Line<'static> {
+    let width = 16usize;
+    let filled = ((used.min(max) as f64 / max as f64) * width as f64) as usize;
+    let color = if over {
+        Color::Red
+    } else if pct > 80 {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
+    Line::from(vec![
+        Span::styled("█".repeat(filled), Style::default().fg(color)),
+        Span::styled(
+            "░".repeat(width - filled),
+            Style::default().fg(Color::Rgb(50, 50, 50)),
+        ),
+        Span::styled(format!(" {pct}%"), Style::default().fg(color)),
+    ])
+}
+
+fn draw_status(f: &mut Frame, area: Rect, app: &App) {
+    let sel = app.tree.get(app.tree_idx);
+    let path = sel
+        .map(|i| {
+            i.path
+                .strip_prefix(&app.root)
+                .unwrap_or(&i.path)
+                .display()
+                .to_string()
+        })
+        .unwrap_or_default();
+
+    let line = Line::from(vec![
+        Span::styled(" ", Style::default()),
+        Span::styled(app.status.clone(), Style::default().fg(Color::DarkGray)),
+        Span::raw("  "),
+        Span::styled(path, Style::default().fg(Color::Gray)),
+    ]);
+    f.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_hints(f: &mut Frame, area: Rect) {
+    let hints = [
+        ("↑↓/jk", "移动"),
+        ("⏎", "打开"),
+        ("tab", "折叠"),
+        ("J/K", "换 bot"),
+        ("1/2", "页"),
+        ("r", "重扫"),
+        ("?", "帮助"),
+        ("q", "退出"),
+    ];
+    let mut spans = vec![Span::raw(" ")];
+    for (k, v) in hints {
+        spans.push(Span::styled(
+            k.to_string(),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Rgb(120, 120, 120))
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {v}  "),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_help(f: &mut Frame, area: Rect) {
+    let text = vec![
+        Line::from(Span::styled(
+            "lazymaus — MausBot 可编辑文件浏览器",
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled("导航", Style::default().fg(Color::Yellow))),
+        Line::from("  j/↓   k/↑     上下移动"),
+        Line::from("  g     G       跳到首/尾"),
+        Line::from("  J     K       下一个/上一个 bot"),
+        Line::from(""),
+        Line::from(Span::styled("操作", Style::default().fg(Color::Yellow))),
+        Line::from("  ⏎ / o         打开选中文件（退出后用 $EDITOR 打开）"),
+        Line::from("  tab / 空格    展开或折叠目录"),
+        Line::from("  h / l         折叠 / 展开"),
+        Line::from("  r             重新扫描磁盘"),
+        Line::from(""),
+        Line::from(Span::styled("视图", Style::default().fg(Color::Yellow))),
+        Line::from("  1             机器人文件页"),
+        Line::from("  2             团队文件页"),
+        Line::from("  ?             本帮助"),
+        Line::from("  q / Ctrl-C    退出"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "只显示 workspaces/<id>/memory|tools、MEMORY.md、bots/<id>/SOUL.md 和团队级配置文件。",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(Span::styled(" 帮助 ", Style::default().fg(Color::Cyan)));
+    f.render_widget(Paragraph::new(text).block(block), area);
+}

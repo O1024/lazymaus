@@ -1,0 +1,21 @@
+[package]
+name = "lazymaus"
+version = "0.1.0"
+edition = "2021"
+description = "A lazygit-style terminal browser for the OpenMausBot data directory"
+license = "MIT"
+repository = "https://github.com/O1024/lazymaus"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = { version = "0.28", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-width = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
