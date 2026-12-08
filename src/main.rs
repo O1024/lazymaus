@@ -2,6 +2,7 @@
 
 mod app;
 mod scan;
+mod trash;
 mod ui;
 
 use std::path::PathBuf;
@@ -38,6 +39,8 @@ fn main() -> ExitCode {
 按键
   j/k 或 ↑↓   移动        ⏎/o      打开文件
   tab/空格    展开折叠    J/K      换 bot
+  d/D         删除        u        撤销
+  1/2/3       页          q        退出
   1/2         切页        r        重扫
   ?           帮助        q        退出"
                 );

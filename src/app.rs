@@ -1,6 +1,7 @@
 //! 应用状态与事件循环
 
 use crate::scan::{self, Node, Snapshot};
+use crate::trash;
 use crate::ui;
 use crossterm::{
     cursor,
@@ -26,12 +27,74 @@ pub struct App {
     pub quit: bool,
     pub show_help: bool,
     pub pending_open: Option<PathBuf>,
+    /// 等待用户确认的删除操作
+    pub confirm: Option<Confirm>,
+    /// 最近一次进回收站的条目，供 u 撤销
+    pub last_trash: Option<trash::Meta>,
+    /// 回收站条目（Tab::Trash 用）
+    pub trash_items: Vec<trash::Meta>,
+    pub trash_idx: usize,
+    /// 按了一次 X，等第二次确认清空
+    pub purge_armed: bool,
+}
+
+/// 删除前的确认状态
+#[derive(Debug, Clone)]
+pub struct Confirm {
+    pub path: PathBuf,
+    pub label: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub is_dir: bool,
+    /// 目录含 5 个以上文件时要打目录名
+    pub needs_typing: Option<String>,
+    /// 用户已输入的内容
+    pub typed: String,
+    /// true = 永久删除（不走回收站）
+    pub permanent: bool,
+    /// 这是受保护的文件
+    pub blocked: Option<String>,
+}
+
+impl Confirm {
+    pub fn prompt(&self) -> String {
+        if let Some(reason) = &self.blocked {
+            return format!("不能删除 {}：{}  [任意键返回]", self.label, reason);
+        }
+        let verb = if self.permanent { "永久删除" } else { "移到回收站" };
+        let size = crate::ui::fmt_size(self.bytes);
+        let what = if self.is_dir {
+            format!("{} 整个目录（{} 个文件，{}）", self.label, self.files, size)
+        } else {
+            format!("{}（{}）", self.label, size)
+        };
+        match &self.needs_typing {
+            Some(name) => format!(
+                "{verb} {what}？\n输入目录名确认：{}",
+                if self.typed.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{}_", self.typed)
+                }
+            ),
+            None => format!("{verb} {what}？[y/N]"),
+        }
+    }
+
+    /// 回车/输入后的判定
+    pub fn ready(&self) -> bool {
+        match &self.needs_typing {
+            Some(name) => self.typed == *name,
+            None => self.typed.eq_ignore_ascii_case("y"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tab {
     Bots,
     Team,
+    Trash,
 }
 
 /// 树里的一行
@@ -157,6 +220,11 @@ impl App {
             quit: false,
             show_help: false,
             pending_open: None,
+            confirm: None,
+            last_trash: None,
+            trash_items: Vec::new(),
+            trash_idx: 0,
+            purge_armed: false,
         };
         app.build_tree();
         app.status = format!(
@@ -191,6 +259,7 @@ impl App {
         match self.tab {
             Tab::Bots => self.build_bot_tree(),
             Tab::Team => self.build_team_tree(),
+            Tab::Trash => {} // 回收站页不用树
         }
         if self.tree_idx >= self.tree.len() {
             self.tree_idx = self.tree.len().saturating_sub(1);
@@ -259,6 +328,212 @@ impl App {
                 detail: format!("{} · {}", crate::ui::fmt_size(t.node.size), t.desc),
                 warn: false,
             });
+        }
+    }
+
+    // ── 删除 ────────────────────────────────────────────────────────
+
+    /// 受保护文件：删了会让服务异常或 bot 失去身份
+    fn protection(path: &Path) -> Option<&'static str> {
+        let name = path.file_name()?.to_string_lossy();
+        match name.as_ref() {
+            "bots.json" => Some("服务运行时状态源，请用服务 API 修改"),
+            "team-memory.json" => Some("团队共享记忆，请用服务 API 修改"),
+            "default-bot.json" => Some("服务配置，请用服务 API 修改"),
+            _ => None,
+        }
+    }
+
+    /// 按 d / D 时先构造确认
+    fn ask_delete(&mut self, permanent: bool) {
+        let Some(item) = self.tree.get(self.tree_idx).cloned() else {
+            return;
+        };
+        let (files, bytes) = trash::measure(&item.path);
+        let is_dir = item.is_dir;
+
+        // 目录含 5 个以上文件要打目录名
+        let needs_typing = if is_dir && files >= 5 {
+            item.path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        self.confirm = Some(Confirm {
+            label: short_path(&item.path),
+            path: item.path.clone(),
+            files,
+            bytes,
+            is_dir,
+            needs_typing,
+            typed: String::new(),
+            permanent,
+            blocked: Self::protection(&item.path).map(|s| s.to_string()),
+        });
+    }
+
+    /// 确认框里的按键
+    fn handle_confirm_key(&mut self, k: KeyEvent) {
+        let Some(c) = self.confirm.clone() else {
+            return;
+        };
+
+        // 受保护的：任意键关掉
+        if c.blocked.is_some() {
+            self.confirm = None;
+            return;
+        }
+
+        match k.code {
+            KeyCode::Esc => {
+                self.confirm = None;
+                self.status = "已取消".into();
+            }
+            KeyCode::Enter => {
+                if c.ready() {
+                    self.do_delete(&c);
+                } else {
+                    self.status = "确认不匹配，已取消".into();
+                    self.confirm = None;
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(c) = self.confirm.as_mut() {
+                    c.typed.pop();
+                }
+            }
+            KeyCode::Char(ch) => {
+                // 单选 y/N 模式：只认 y
+                if c.needs_typing.is_none() {
+                    if ch.eq_ignore_ascii_case(&'y') {
+                        self.do_delete(&c);
+                    } else {
+                        self.confirm = None;
+                        self.status = "已取消".into();
+                    }
+                } else if let Some(c) = self.confirm.as_mut() {
+                    c.typed.push(ch);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn do_delete(&mut self, c: &Confirm) {
+        self.confirm = None;
+        let result = if c.permanent {
+            trash::delete_permanent(&c.path).map(|_| None)
+        } else {
+            trash::move_to_trash(&self.root, &c.path).map(Some)
+        };
+
+        match result {
+            Ok(meta) => {
+                self.status = if c.permanent {
+                    format!("已永久删除 {}", c.label)
+                } else {
+                    format!("已移到回收站 {}  ·  按 u 撤销", c.label)
+                };
+                self.last_trash = meta;
+                self.refresh_trash();
+                self.reload();
+            }
+            Err(e) => {
+                self.status = format!("删除失败：{e}");
+            }
+        }
+    }
+
+    /// u：撤销最近一次删除
+    fn undo_delete(&mut self) {
+        let Some(meta) = self.last_trash.clone() else {
+            self.status = "没有可撤销的删除".into();
+            return;
+        };
+        match trash::restore(&self.root, &meta) {
+            Ok(p) => {
+                self.status = format!("已恢复 {}", short_path(&p));
+                self.last_trash = None;
+                self.refresh_trash();
+                self.reload();
+                self.focus_path(&p);
+            }
+            Err(e) => {
+                self.status = format!("恢复失败：{e}");
+            }
+        }
+    }
+
+    fn refresh_trash(&mut self) {
+        self.trash_items = trash::list(&self.root);
+        if self.trash_idx >= self.trash_items.len() {
+            self.trash_idx = self.trash_items.len().saturating_sub(1);
+        }
+    }
+
+    /// 回收站页的按键
+    fn handle_trash_key(&mut self, k: KeyEvent) {
+        // 除了 X 之外的任何键都解除清空待确认状态
+        if !matches!(k.code, KeyCode::Char('X')) {
+            self.purge_armed = false;
+        }
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.trash_idx + 1 < self.trash_items.len() {
+                    self.trash_idx += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.trash_idx = self.trash_idx.saturating_sub(1);
+            }
+            KeyCode::Enter | KeyCode::Char('r') => {
+                let Some(meta) = self.trash_items.get(self.trash_idx).cloned() else {
+                    return;
+                };
+                match trash::restore(&self.root, &meta) {
+                    Ok(p) => {
+                        self.status = format!("已恢复 {}", short_path(&p));
+                        self.refresh_trash();
+                        self.reload();
+                        self.focus_path(&p);
+                    }
+                    Err(e) => self.status = format!("恢复失败：{e}"),
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                let Some(meta) = self.trash_items.get(self.trash_idx).cloned() else {
+                    return;
+                };
+                match trash::purge(&self.root, &meta) {
+                    Ok(()) => {
+                        self.status = format!("已彻底删除 {}", meta.relative);
+                        self.refresh_trash();
+                    }
+                    Err(e) => self.status = format!("清理失败：{e}"),
+                }
+            }
+            KeyCode::Char('X') => {
+                // 清空整个回收站：要按两次，第一次只提示
+                if self.purge_armed {
+                    match trash::purge_all(&self.root) {
+                        Ok(n) => {
+                            self.status = format!("已清空回收站（{n} 项）");
+                            self.purge_armed = false;
+                            self.refresh_trash();
+                        }
+                        Err(e) => self.status = format!("清空失败：{e}"),
+                    }
+                } else {
+                    self.purge_armed = true;
+                    self.status = format!(
+                        "清空全部 {} 项？再按一次 X 确认，其他键取消",
+                        self.trash_items.len()
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
@@ -363,8 +638,36 @@ impl App {
         if k.kind != KeyEventKind::Press {
             return;
         }
+        // 确认框优先吃掉所有按键
+        if self.confirm.is_some() {
+            self.handle_confirm_key(k);
+            return;
+        }
         if self.show_help {
             self.show_help = false;
+            return;
+        }
+        // 回收站页有自己的键位
+        if self.tab == Tab::Trash {
+            match k.code {
+                KeyCode::Char('q') => self.quit = true,
+                KeyCode::Char('1') => {
+                    self.tab = Tab::Bots;
+                    self.tree_idx = 0;
+                    self.build_tree();
+                }
+                KeyCode::Char('2') => {
+                    self.tab = Tab::Team;
+                    self.tree_idx = 0;
+                    self.build_tree();
+                }
+                KeyCode::Char('3') => self.refresh_trash(),
+                KeyCode::Char('?') | KeyCode::F(1) => self.show_help = true,
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.quit = true
+                }
+                _ => self.handle_trash_key(k),
+            }
             return;
         }
         match k.code {
@@ -377,6 +680,9 @@ impl App {
             KeyCode::Tab => self.toggle(),
             KeyCode::Char(' ') => self.toggle(),
             KeyCode::Enter | KeyCode::Char('o') => self.open_current(),
+            KeyCode::Char('d') => self.ask_delete(false),
+            KeyCode::Char('D') => self.ask_delete(true),
+            KeyCode::Char('u') => self.undo_delete(),
             KeyCode::Char('l') | KeyCode::Right => {
                 if let Some(item) = self.tree.get(self.tree_idx) {
                     if item.is_dir && self.collapsed.contains(&item.path) {
@@ -403,8 +709,13 @@ impl App {
                 self.tree_idx = 0;
                 self.build_tree();
             }
+            KeyCode::Char('3') => {
+                self.tab = Tab::Trash;
+                self.refresh_trash();
+            }
             KeyCode::Char('r') => {
                 self.reload();
+                self.refresh_trash();
                 self.status = "已重扫".into();
             }
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,

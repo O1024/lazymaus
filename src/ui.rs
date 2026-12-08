@@ -60,6 +60,13 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     draw_tabs(f, chunks[0], app);
 
+    if app.tab == Tab::Trash {
+        draw_trash(f, chunks[1], app);
+        draw_status(f, chunks[2], app);
+        draw_hints(f, chunks[3]);
+        return;
+    }
+
     // 左边 bot 列表 | 右边文件树 | 最右信息
     let body = Layout::default()
         .direction(Direction::Horizontal)
@@ -75,7 +82,73 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_info(f, body[2], app);
 
     draw_status(f, chunks[2], app);
-    draw_hints(f, chunks[3]);
+    // 有确认框时，底部换成确认提示
+    match &app.confirm {
+        Some(c) => draw_confirm(f, chunks[3], c),
+        None => draw_hints(f, chunks[3]),
+    }
+}
+
+fn draw_confirm(f: &mut Frame, area: Rect, c: &crate::app::Confirm) {
+    let blocked = c.blocked.is_some();
+    let style = if blocked {
+        Style::default().fg(Color::Black).bg(Color::Red).add_modifier(Modifier::BOLD)
+    } else if c.permanent {
+        Style::default().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)
+    };
+    let text = c.prompt().replace('\n', "  ");
+    f.render_widget(Paragraph::new(Span::styled(format!(" {text} "), style)), area);
+}
+
+fn draw_trash(f: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Span::styled(
+            format!(" 回收站 · {} 项 ", app.trash_items.len()),
+            Style::default().fg(Color::Cyan),
+        ));
+
+    if app.trash_items.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "  空。按 d 删除的文件会先放这里。",
+                Style::default().fg(Color::DarkGray),
+            )))
+            .block(block),
+            area,
+        );
+        return;
+    }
+
+    let items: Vec<ListItem> = app
+        .trash_items
+        .iter()
+        .map(|m| {
+            let line1 = Line::from(vec![
+                Span::styled("▪ ", Style::default().fg(Color::Yellow)),
+                Span::styled(m.relative.clone(), Style::default().fg(Color::White)),
+            ]);
+            let line2 = Line::from(Span::styled(
+                format!(
+                    "   {}  ·  {} 个文件  ·  {}  ·  {}",
+                    m.stamp,
+                    m.files,
+                    fmt_size(m.bytes),
+                    m.bot.as_deref().unwrap_or("团队")
+                ),
+                Style::default().fg(Color::DarkGray),
+            ));
+            ListItem::new(vec![line1, line2])
+        })
+        .collect();
+
+    let mut state = ListState::default();
+    state.select(Some(app.trash_idx));
+    f.render_stateful_widget(List::new(items).block(block), area, &mut state);
 }
 
 fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
@@ -97,6 +170,11 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
         Span::raw("  "),
         mk("Bots", app.tab == Tab::Bots, "1"),
         mk("Team", app.tab == Tab::Team, "2"),
+        mk(
+            &format!("Trash{}", if app.trash_items.is_empty() { String::new() } else { format!(" {}", app.trash_items.len()) }),
+            app.tab == Tab::Trash,
+            "3",
+        ),
         Span::raw("  "),
         Span::styled(
             app.root.display().to_string(),
@@ -176,6 +254,7 @@ fn draw_tree(f: &mut Frame, area: Rect, app: &App) {
             .map(|b| format!(" {} · {} ", b.name, b.title))
             .unwrap_or_else(|| " 文件 ".into()),
         Tab::Team => " 团队文件 ".into(),
+        Tab::Trash => " 回收站 ".into(),
     };
 
     let mut items: Vec<ListItem> = Vec::new();
@@ -344,6 +423,22 @@ fn draw_info(f: &mut Frame, area: Rect, app: &App) {
                 )));
             }
         }
+        Tab::Trash => {
+            lines.push(Line::from(Span::styled(
+                "回收站",
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("{} 项", app.trash_items.len()),
+                Style::default().fg(Color::White),
+            )));
+            let total: u64 = app.trash_items.iter().map(|m| m.bytes).sum();
+            lines.push(Line::from(Span::styled(
+                fmt_size(total),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
     }
 
     let block = Block::default()
@@ -400,10 +495,11 @@ fn draw_hints(f: &mut Frame, area: Rect) {
     let hints = [
         ("↑↓/jk", "移动"),
         ("⏎", "打开"),
+        ("d", "删除"),
+        ("u", "撤销"),
         ("tab", "折叠"),
         ("J/K", "换 bot"),
-        ("1/2", "页"),
-        ("r", "重扫"),
+        ("1/2/3", "页"),
         ("?", "帮助"),
         ("q", "退出"),
     ];
@@ -440,13 +536,31 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::from("  ⏎ / o         打开选中文件（退出后用 $EDITOR 打开）"),
         Line::from("  tab / 空格    展开或折叠目录"),
         Line::from("  h / l         折叠 / 展开"),
+        Line::from("  d             删除到回收站（可撤销）"),
+        Line::from("  D             永久删除（不走回收站）"),
+        Line::from("  u             撤销上一次删除"),
         Line::from("  r             重新扫描磁盘"),
+        Line::from(""),
+        Line::from(Span::styled("回收站（3 键）", Style::default().fg(Color::Yellow))),
+        Line::from("  ⏎ / r         恢复选中项"),
+        Line::from("  x / Del       彻底删除选中项"),
+        Line::from("  X             清空回收站（连按两次）"),
         Line::from(""),
         Line::from(Span::styled("视图", Style::default().fg(Color::Yellow))),
         Line::from("  1             机器人文件页"),
         Line::from("  2             团队文件页"),
+        Line::from("  3             回收站"),
         Line::from("  ?             本帮助"),
         Line::from("  q / Ctrl-C    退出"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "删除前会确认；目录含 5 个以上文件时要求输入目录名。",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(Span::styled(
+            "bots.json / team-memory.json / default-bot.json 受保护，不允许在界面里删除。",
+            Style::default().fg(Color::DarkGray),
+        )),
         Line::from(""),
         Line::from(Span::styled(
             "只显示 workspaces/<id>/memory|tools、MEMORY.md、bots/<id>/SOUL.md 和团队级配置文件。",
