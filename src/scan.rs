@@ -1,6 +1,8 @@
 //! 扫描 .openmausbot，只挑出人需要手动维护的文件
 
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 pub const MEMORY_MAX_LINES: usize = 200;
@@ -251,4 +253,86 @@ pub fn all_files(snap: &Snapshot) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// 便宜的变化探测：只 stat 目录项 + 文件 mtime/大小，不读内容。
+///
+/// 用来判断「磁盘上的可维护文件有没有被别处改过」。返回的字符串只要
+/// 有任何差异（新增/删除/改名/改内容/改大小）就会不同；同样的状态
+/// 一定得到同样的值，所以可以拿来和上一轮比较。
+pub fn fingerprint(root: &Path) -> String {
+    let mut h = DefaultHasher::new();
+
+    // 团队级文件
+    for name in ["team-memory.json", "bots.json", "default-bot.json"] {
+        hash_entry(&root.join(name), &mut h);
+    }
+
+    // 每个 bot 的四类位置
+    for (id, _, _, _) in read_bot_defs(root) {
+        let ws = root.join("workspaces").join(&id);
+        hash_tree(&ws.join("memory"), &mut h, 0);
+        hash_tree(&ws.join("tools"), &mut h, 0);
+        hash_entry(&ws.join("MEMORY.md"), &mut h);
+        hash_entry(&root.join("bots").join(&id).join("SOUL.md"), &mut h);
+    }
+
+    // bots.json 本身也在上面 hash 过，但新增/删除 bot 会改变 ws 列表，
+    // 那一层由上面循环覆盖。
+
+    // 回收站也要盯：别的实例删了东西，回收站页得跟上
+    hash_tree(&root.join(".lazymaus-trash"), &mut h, 0);
+
+    format!("{:016x}", h.finish())
+}
+
+fn hash_entry(path: &Path, h: &mut DefaultHasher) {
+    let Ok(meta) = fs::metadata(path) else {
+        "missing".hash(h);
+        return;
+    };
+    path.file_name().hash(h);
+    meta.len().hash(h);
+    if let Ok(t) = meta.modified() {
+        if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+            d.as_nanos().hash(h);
+        }
+    }
+}
+
+fn hash_tree(dir: &Path, h: &mut DefaultHasher, depth: usize) {
+    // 防止异常深的目录把栈吃光
+    if depth > 16 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        "no-dir".hash(h);
+        return;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    for name in names {
+        let p = dir.join(&name);
+        name.hash(h);
+        match fs::metadata(&p) {
+            Ok(m) if m.is_dir() => {
+                "d".hash(h);
+                hash_tree(&p, h, depth + 1);
+            }
+            Ok(m) => {
+                "f".hash(h);
+                m.len().hash(h);
+                if let Ok(t) = m.modified() {
+                    if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                        d.as_nanos().hash(h);
+                    }
+                }
+            }
+            Err(_) => "gone".hash(h),
+        }
+    }
 }

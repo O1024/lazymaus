@@ -248,13 +248,20 @@ fn truncate(s: &str, width: usize) -> String {
 }
 
 fn draw_tree(f: &mut Frame, area: Rect, app: &App) {
-    let title = match app.tab {
+    let base_title = match app.tab {
         Tab::Bots => app
             .current_bot()
             .map(|b| format!(" {} · {} ", b.name, b.title))
             .unwrap_or_else(|| " 文件 ".into()),
         Tab::Team => " 团队文件 ".into(),
         Tab::Trash => " 回收站 ".into(),
+    };
+    // 刚同步过外部改动 → 标题前亮一个小圆点，两秒后消失
+    let title = match app.last_sync {
+        Some(t) if t.elapsed() < std::time::Duration::from_secs(2) => {
+            format!(" ● {}", base_title.trim())
+        }
+        _ => base_title,
     };
 
     let mut items: Vec<ListItem> = Vec::new();

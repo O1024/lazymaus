@@ -36,6 +36,14 @@ pub struct App {
     pub trash_idx: usize,
     /// 按了一次 X，等第二次确认清空
     pub purge_armed: bool,
+    /// 上次看到的磁盘指纹，变了就自动重扫
+    pub fp: String,
+    /// 自动重扫的间隔节流
+    pub last_auto_check: std::time::Instant,
+    /// 自动重扫次数（状态栏可提示）
+    pub auto_refreshed: u32,
+    /// 最近一次自动同步的时刻，用于闪烁指示
+    pub last_sync: Option<std::time::Instant>,
 }
 
 /// 删除前的确认状态
@@ -208,6 +216,7 @@ fn default_collapsed(snap: &scan::Snapshot) -> HashSet<PathBuf> {
 impl App {
     fn new(root: PathBuf) -> Self {
         let snap = scan::scan(&root);
+        let fp = scan::fingerprint(&root);
         let mut app = Self {
             root,
             collapsed: default_collapsed(&snap),
@@ -225,6 +234,10 @@ impl App {
             trash_items: Vec::new(),
             trash_idx: 0,
             purge_armed: false,
+            fp,
+            last_auto_check: std::time::Instant::now(),
+            auto_refreshed: 0,
+            last_sync: None,
         };
         app.build_tree();
         app.status = format!(
@@ -240,7 +253,71 @@ impl App {
         if self.bot_idx >= self.snap.bots.len() {
             self.bot_idx = 0;
         }
+        self.fp = scan::fingerprint(&self.root);
         self.build_tree();
+    }
+
+    /// 外部改动了磁盘上的文件时自动重扫。
+    ///
+    /// 只在「指纹变了」且不在删确认中时动，避免打断用户输入；
+    /// 光标尽量留在原来那个文件上，别让界面跳走。
+    pub fn check_external_changes(&mut self) {
+        // 200ms 一次 stat 成本可以接受，但没必要更密
+        if self.last_auto_check.elapsed() < std::time::Duration::from_millis(500) {
+            return;
+        }
+        self.last_auto_check = std::time::Instant::now();
+
+        // 正在输入删除确认时别刷新，否则列表一变光标就错位
+        if self.confirm.is_some() {
+            return;
+        }
+
+        let now = scan::fingerprint(&self.root);
+        if now == self.fp {
+            return;
+        }
+        self.fp = now;
+
+        // 记住当前选中的路径，重扫后回到原处
+        let anchor = self.tree.get(self.tree_idx).map(|it| it.path.clone());
+        let old_defaults = default_collapsed(&self.snap);
+        let old_files = self.snap.total_files();
+        let old_bots = self.snap.bots.len();
+
+        self.snap = scan::scan(&self.root);
+        if self.bot_idx >= self.snap.bots.len() {
+            self.bot_idx = 0;
+        }
+        self.build_tree();
+
+        // 只折叠「这次才出现」的自动目录；用户手动展开过的保持展开
+        for p in default_collapsed(&self.snap) {
+            if !old_defaults.contains(&p) {
+                self.collapsed.insert(p);
+            }
+        }
+        // 清掉已经不存在的路径，别让集合无限长
+        self.collapsed.retain(|p| p.exists());
+
+        if let Some(a) = anchor {
+            if let Some(i) = self.tree.iter().position(|it| it.path == a) {
+                self.tree_idx = i;
+            }
+        }
+        if self.tab == Tab::Trash {
+            self.refresh_trash();
+        }
+        self.auto_refreshed = self.auto_refreshed.saturating_add(1);
+        self.last_sync = Some(std::time::Instant::now());
+
+        // 只在文件数/ bot 数真的变了才写状态栏，否则每半分钟就被
+        // bot 的日志写入冲掉一次用户自己刚设的提示。
+        let new_files = self.snap.total_files();
+        let new_bots = self.snap.bots.len();
+        if new_files != old_files || new_bots != old_bots {
+            self.status = format!("已同步外部改动（{new_bots} 个 bot · {new_files} 个文件）");
+        }
     }
 
     /// 把光标移到指定路径所在的行（编辑完回来时用）
@@ -730,11 +807,13 @@ fn event_loop(terminal: &mut Tui, app: &mut App) -> io::Result<()> {
         if app.quit {
             return Ok(());
         }
+        // 等按键，同时把「外部文件改动」也当作一种事件
         if event::poll(std::time::Duration::from_millis(200))? {
             if let Event::Key(k) = event::read()? {
                 app.handle_key(k);
             }
         }
+        app.check_external_changes();
     }
 }
 
