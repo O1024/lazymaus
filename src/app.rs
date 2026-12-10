@@ -44,6 +44,12 @@ pub struct App {
     pub auto_refreshed: u32,
     /// 最近一次自动同步的时刻，用于闪烁指示
     pub last_sync: Option<std::time::Instant>,
+    /// 当前预览的是哪个文件（避免每帧重复读盘）
+    pub preview_path: Option<PathBuf>,
+    /// 预览内容
+    pub preview: Option<crate::preview::Preview>,
+    /// 预览滚动位置
+    pub preview_scroll: usize,
 }
 
 /// 删除前的确认状态
@@ -238,6 +244,9 @@ impl App {
             last_auto_check: std::time::Instant::now(),
             auto_refreshed: 0,
             last_sync: None,
+            preview_path: None,
+            preview: None,
+            preview_scroll: 0,
         };
         app.build_tree();
         app.status = format!(
@@ -341,6 +350,11 @@ impl App {
         if self.tree_idx >= self.tree.len() {
             self.tree_idx = self.tree.len().saturating_sub(1);
         }
+        // 树重建后光标下的文件可能变了
+        if self.preview_path.is_some() {
+            self.preview_path = None;
+        }
+        self.refresh_preview();
     }
 
     fn build_bot_tree(&mut self) {
@@ -660,11 +674,46 @@ impl App {
     fn move_down(&mut self) {
         if self.tree_idx + 1 < self.tree.len() {
             self.tree_idx += 1;
+            self.refresh_preview();
         }
     }
 
     fn move_up(&mut self) {
+        let before = self.tree_idx;
         self.tree_idx = self.tree_idx.saturating_sub(1);
+        if before != self.tree_idx {
+            self.refresh_preview();
+        }
+    }
+
+    /// 光标换到别的文件时重读预览；同一文件不重复读盘
+    pub fn refresh_preview(&mut self) {
+        self.preview_scroll = 0;
+        let Some(item) = self.tree.get(self.tree_idx) else {
+            self.preview_path = None;
+            self.preview = None;
+            return;
+        };
+        if item.is_dir {
+            self.preview_path = None;
+            self.preview = None;
+            return;
+        }
+        if self.preview_path.as_deref() == Some(item.path.as_path()) {
+            return;
+        }
+        self.preview_path = Some(item.path.clone());
+        self.preview = crate::preview::read(&item.path);
+    }
+
+    /// 预览上下滚动
+    pub fn scroll_preview(&mut self, delta: isize) {
+        let total = self.preview.as_ref().map(|p| p.lines.len()).unwrap_or(0);
+        if total == 0 {
+            return;
+        }
+        let cur = self.preview_scroll as isize + delta;
+        self.preview_scroll = cur.clamp(0, total.saturating_sub(1) as isize) as usize;
     }
 
     fn toggle(&mut self) {
@@ -752,14 +801,24 @@ impl App {
             KeyCode::Char('?') | KeyCode::F(1) => self.show_help = true,
             KeyCode::Char('j') | KeyCode::Down => self.move_down(),
             KeyCode::Char('k') | KeyCode::Up => self.move_up(),
-            KeyCode::Char('g') => self.tree_idx = 0,
-            KeyCode::Char('G') => self.tree_idx = self.tree.len().saturating_sub(1),
+            KeyCode::Char('g') => {
+                self.tree_idx = 0;
+                self.refresh_preview();
+            }
+            KeyCode::Char('G') => {
+                self.tree_idx = self.tree.len().saturating_sub(1);
+                self.refresh_preview();
+            }
             KeyCode::Tab => self.toggle(),
             KeyCode::Char(' ') => self.toggle(),
             KeyCode::Enter | KeyCode::Char('o') => self.open_current(),
-            KeyCode::Char('d') => self.ask_delete(false),
+            KeyCode::Char('d') if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.ask_delete(false)
+            }
             KeyCode::Char('D') => self.ask_delete(true),
-            KeyCode::Char('u') => self.undo_delete(),
+            KeyCode::Char('u') if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.undo_delete()
+            }
             KeyCode::Char('l') | KeyCode::Right => {
                 if let Some(item) = self.tree.get(self.tree_idx) {
                     if item.is_dir && self.collapsed.contains(&item.path) {
@@ -795,6 +854,15 @@ impl App {
                 self.refresh_trash();
                 self.status = "已重扫".into();
             }
+            // 预览滚动
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_preview(-10)
+            }
+            KeyCode::Char('d') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_preview(10)
+            }
+            KeyCode::Char('[') => self.scroll_preview(-1),
+            KeyCode::Char(']') => self.scroll_preview(1),
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
             _ => {}
         }

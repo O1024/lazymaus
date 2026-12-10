@@ -67,13 +67,13 @@ pub fn draw(f: &mut Frame, app: &App) {
         return;
     }
 
-    // 左边 bot 列表 | 右边文件树 | 最右信息
+    // 左边 bot 列表 | 中间文件树 | 右边预览/详情
     let body = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(24),
-            Constraint::Min(30),
-            Constraint::Length(28),
+            Constraint::Length(22),
+            Constraint::Min(28),
+            Constraint::Percentage(42),
         ])
         .split(chunks[1]);
 
@@ -332,7 +332,93 @@ fn draw_tree(f: &mut Frame, area: Rect, app: &App) {
     f.render_stateful_widget(list, area, &mut state);
 }
 
+fn draw_preview(f: &mut Frame, area: Rect, app: &App, pv: &crate::preview::Preview) {
+    let name = app
+        .preview_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "预览".into());
+
+    // 标题带滚动位置指示
+    let total = pv.lines.len();
+    let title = if total > 0 {
+        format!(
+            " {} · {} {}/{} ",
+            name,
+            fmt_size(pv.size),
+            app.preview_scroll + 1,
+            total
+        )
+    } else {
+        format!(" {} · {} ", name, fmt_size(pv.size))
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Span::styled(title, Style::default().fg(Color::Cyan)));
+
+    if pv.lines.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "  （空文件）",
+                Style::default().fg(Color::DarkGray),
+            )))
+            .block(block),
+            area,
+        );
+        return;
+    }
+
+    let visible = area.height.saturating_sub(2) as usize;
+    let start = app.preview_scroll.min(pv.lines.len().saturating_sub(1));
+
+    let mut out: Vec<Line> = Vec::new();
+    for i in start..pv.lines.len().min(start + visible) {
+        let raw = &pv.lines[i];
+        // 简单的 Markdown 观感：标题加粗着色
+        let style = if raw.starts_with('#') {
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else if raw.trim_start().starts_with("- ")
+            || raw.trim_start().starts_with("* ")
+            || raw.trim_start().starts_with("· ")
+        {
+            Style::default().fg(Color::Gray)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        out.push(Line::from(Span::styled(raw.clone(), style)));
+    }
+
+    // 底部提示还有多少行
+    let rest = pv.lines.len().saturating_sub(start + visible);
+    if rest > 0 {
+        out.push(Line::from(Span::styled(
+            format!("  ⋯ 还有 {rest} 行（] 下翻  [ 上翻）"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else if pv.truncated {
+        out.push(Line::from(Span::styled(
+            "  ⋯ 文件更长，仅预览开头",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    f.render_widget(Paragraph::new(out).block(block), area);
+}
+
 fn draw_info(f: &mut Frame, area: Rect, app: &App) {
+    // 光标停在文件上 → 右侧变成预览
+    if let Some(pv) = &app.preview {
+        draw_preview(f, area, app, pv);
+        return;
+    }
+    draw_info_orig(f, area, app);
+}
+
+fn draw_info_orig(f: &mut Frame, area: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
 
     match app.tab {
@@ -542,6 +628,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::from(Span::styled("操作", Style::default().fg(Color::Yellow))),
         Line::from("  ⏎ / o         打开选中文件（退出后用 $EDITOR 打开）"),
         Line::from("  tab / 空格    展开或折叠目录"),
+        Line::from("  [ / ]         预览上翻 / 下翻一行"),
+        Line::from("  Ctrl+u/Ctrl+d 预览上翻 / 下翻十行"),
         Line::from("  h / l         折叠 / 展开"),
         Line::from("  d             删除到回收站（可撤销）"),
         Line::from("  D             永久删除（不走回收站）"),
