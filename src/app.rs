@@ -50,6 +50,33 @@ pub struct App {
     pub preview: Option<crate::preview::Preview>,
     /// 预览滚动位置
     pub preview_scroll: usize,
+    /// 正在重命名的输入状态
+    pub rename: Option<Rename>,
+}
+
+/// 重命名输入状态
+#[derive(Debug, Clone)]
+pub struct Rename {
+    /// 要改的文件的完整路径
+    pub path: PathBuf,
+    /// 原文件名
+    pub original: String,
+    /// 用户当前输入的新名字
+    pub typed: String,
+    /// 受保护，不允许改
+    pub blocked: Option<String>,
+    /// 上一次尝试的错误提示
+    pub error: Option<String>,
+}
+
+impl Rename {
+    /// 完整路径（原目录 + 新名字）
+    pub fn target(&self) -> PathBuf {
+        match self.path.parent() {
+            Some(dir) => dir.join(&self.typed),
+            None => PathBuf::from(&self.typed),
+        }
+    }
 }
 
 /// 删除前的确认状态
@@ -247,6 +274,7 @@ impl App {
             preview_path: None,
             preview: None,
             preview_scroll: 0,
+            rename: None,
         };
         app.build_tree();
         app.status = format!(
@@ -537,6 +565,138 @@ impl App {
         }
     }
 
+    // ── 重命名 ──────────────────────────────────────────────────────
+
+    /// R：开始重命名光标所在项
+    fn ask_rename(&mut self) {
+        let Some(item) = self.tree.get(self.tree_idx).cloned() else {
+            return;
+        };
+        let name = match item.path.file_name() {
+            Some(n) => n.to_string_lossy().to_string(),
+            None => return,
+        };
+        self.rename = Some(Rename {
+            original: name.clone(),
+            typed: name,
+            blocked: Self::rename_protection(&item.path)
+                .or_else(|| {
+                    if item.is_dir {
+                        Self::rename_dir_protection(&item.path)
+                    } else {
+                        None
+                    }
+                })
+                .map(|s| s.to_string()),
+            path: item.path.clone(),
+            error: None,
+        });
+    }
+
+    /// 这些文件改名会让服务找不到它们
+    fn rename_protection(path: &Path) -> Option<&'static str> {
+        let name = path.file_name()?.to_string_lossy();
+        match name.as_ref() {
+            "bots.json" => Some("服务按这个名字读 bot 定义，改名会让服务读不到"),
+            "team-memory.json" => Some("服务按这个名字读团队记忆，改名会让服务读不到"),
+            "default-bot.json" => Some("服务按这个名字读默认 bot，改名会让服务读不到"),
+            _ => None,
+        }
+    }
+
+    /// 受管目录改名后 lazymaus 就扫不到了，等于把它从视野里弄丢。
+    fn rename_dir_protection(path: &Path) -> Option<&'static str> {
+        let name = path.file_name()?.to_string_lossy();
+        match name.as_ref() {
+            "memory" => Some("服务按 memory/ 这个名字找记忆目录，改名后它就不在管理范围里了"),
+            "tools" => Some("服务按 tools/ 这个名字找工具目录，改名后它就不在管理范围里了"),
+            _ => None,
+        }
+    }
+
+    /// 重命名输入框里的按键
+    fn handle_rename_key(&mut self, k: KeyEvent) {
+        let Some(r) = self.rename.clone() else {
+            return;
+        };
+
+        // 受保护的：任意键关掉
+        if r.blocked.is_some() {
+            self.rename = None;
+            self.status = format!("不能重命名 {}", r.original);
+            return;
+        }
+
+        match k.code {
+            KeyCode::Esc => {
+                self.rename = None;
+                self.status = "已取消重命名".into();
+            }
+            KeyCode::Enter => self.do_rename(&r),
+            KeyCode::Backspace => {
+                if let Some(r) = self.rename.as_mut() {
+                    r.typed.pop();
+                    r.error = None;
+                }
+            }
+            KeyCode::Char(ch) => {
+                // 路径分隔符和空字符会让改名变成移动，直接拒绝
+                if ch != '/' && ch != '\\' && ch != '\0' {
+                    if let Some(r) = self.rename.as_mut() {
+                        r.typed.push(ch);
+                        r.error = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn do_rename(&mut self, r: &Rename) {
+        let new = r.typed.trim().to_string();
+
+        if new.is_empty() {
+            if let Some(r) = self.rename.as_mut() {
+                r.error = Some("名字不能为空".into());
+            }
+            return;
+        }
+        if new == r.original {
+            self.rename = None;
+            self.status = "名字没变".into();
+            return;
+        }
+        if new.starts_with('.') {
+            if let Some(r) = self.rename.as_mut() {
+                r.error = Some("不能改成隐藏文件".into());
+            }
+            return;
+        }
+
+        let target = r.target();
+        if target.exists() {
+            if let Some(r) = self.rename.as_mut() {
+                r.error = Some("同名文件已存在".into());
+            }
+            return;
+        }
+
+        match std::fs::rename(&r.path, &target) {
+            Ok(()) => {
+                let label = short_path(&r.path);
+                self.rename = None;
+                self.reload();
+                self.focus_path(&target);
+                self.status = format!("已重命名 {label} → {new}");
+            }
+            Err(e) => {
+                if let Some(r) = self.rename.as_mut() {
+                    r.error = Some(format!("{e}"));
+                }
+            }
+        }
+    }
+
     /// u：撤销最近一次删除
     fn undo_delete(&mut self) {
         let Some(meta) = self.last_trash.clone() else {
@@ -769,6 +929,11 @@ impl App {
             self.handle_confirm_key(k);
             return;
         }
+        // 重命名输入框同理
+        if self.rename.is_some() {
+            self.handle_rename_key(k);
+            return;
+        }
         if self.show_help {
             self.show_help = false;
             return;
@@ -816,6 +981,7 @@ impl App {
                 self.ask_delete(false)
             }
             KeyCode::Char('D') => self.ask_delete(true),
+            KeyCode::Char('R') => self.ask_rename(),
             KeyCode::Char('u') if !k.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.undo_delete()
             }

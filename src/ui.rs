@@ -82,11 +82,43 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_info(f, body[2], app);
 
     draw_status(f, chunks[2], app);
-    // 有确认框时，底部换成确认提示
-    match &app.confirm {
-        Some(c) => draw_confirm(f, chunks[3], c),
-        None => draw_hints(f, chunks[3]),
+    // 有确认框时，底部换成确认提示；有重命名时换成输入行
+    if let Some(r) = &app.rename {
+        draw_rename(f, chunks[3], r);
+    } else {
+        match &app.confirm {
+            Some(c) => draw_confirm(f, chunks[3], c),
+            None => draw_hints(f, chunks[3]),
+        }
     }
+}
+
+fn draw_rename(f: &mut Frame, area: Rect, r: &crate::app::Rename) {
+    if let Some(reason) = &r.blocked {
+        let style = Style::default()
+            .fg(Color::Black)
+            .bg(Color::Red)
+            .add_modifier(Modifier::BOLD);
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                format!(" 不能重命名 {}：{}  [任意键返回] ", r.original, reason),
+                style,
+            )),
+            area,
+        );
+        return;
+    }
+
+    let style = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+
+    let mut text = format!(" 重命名为 {}_  [⏎ 确认  Esc 取消] ", r.typed);
+    if let Some(e) = &r.error {
+        text = format!(" ⚠ {e}  ·  {}", text.trim());
+    }
+    f.render_widget(Paragraph::new(Span::styled(text, style)), area);
 }
 
 fn draw_confirm(f: &mut Frame, area: Rect, c: &crate::app::Confirm) {
@@ -632,6 +664,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::from("  Ctrl+u/Ctrl+d 预览上翻 / 下翻十行"),
         Line::from("  h / l         折叠 / 展开"),
         Line::from("  d             删除到回收站（可撤销）"),
+        Line::from("  R             重命名（⏎ 确认  Esc 取消）"),
         Line::from("  D             永久删除（不走回收站）"),
         Line::from("  u             撤销上一次删除"),
         Line::from("  r             重新扫描磁盘"),
